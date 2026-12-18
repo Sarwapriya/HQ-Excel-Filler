@@ -78,9 +78,16 @@ class BaseProvider(ABC):
             result[f.name] = value
         return result
 
+    def _client(self, secrets: dict) -> HttpClient:
+        return HttpClient(self.config.timeout, list(secrets.values()), self._transport)
+
     def _request(self, method: str, url: str, headers: dict, secrets: dict, body=None):
-        http = HttpClient(self.config.timeout, list(secrets.values()), self._transport)
-        return http.request_json(method, url, {**self.config.extra_headers, **headers}, body)
+        return self._client(secrets).request_json(
+            method, url, {**self.config.extra_headers, **headers}, body)
+
+    def _request_text(self, method: str, url: str, headers: dict, secrets: dict, body=None) -> str:
+        return self._client(secrets).request_text(
+            method, url, {**self.config.extra_headers, **headers}, body)
 
     @abstractmethod
     def authenticate(self) -> Status: ...

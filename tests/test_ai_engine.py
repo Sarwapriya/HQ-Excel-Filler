@@ -5,7 +5,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import httpx
 from openpyxl import Workbook
@@ -14,7 +13,6 @@ from ai_engine import errors as e
 from ai_engine import knox_provider
 from ai_engine.excel_analyzer import read_template
 from ai_engine.http_client import HttpClient
-from ai_engine.knox_provider import KnoxContract
 from ai_engine.mapping_engine import MappingEngine, build_result
 from ai_engine.provider_manager import ProviderManager
 from ai_engine.response_parser import extract_json, parse_mapping
@@ -170,6 +168,12 @@ class Http(unittest.TestCase):
         with self.assertRaises(e.InvalidResponseError):
             self.call(lambda r: httpx.Response(200, text="<html>"))
 
+    def test_text_response_is_passed_through(self):
+        stream = 'data: {"event_status": "CHUNK", "content": "hi"}\n\n'
+        client = HttpClient(5, [], httpx.MockTransport(
+            lambda r: httpx.Response(200, text=stream)), lambda s: None)
+        self.assertEqual(client.request_text("POST", "https://x.test/a", {}, {}), stream)
+
 
 class Providers(unittest.TestCase):
     def setUp(self):
@@ -183,38 +187,71 @@ class Providers(unittest.TestCase):
             return httpx.Response(200, json=reply)
         return ProviderManager(self.settings, self.store, httpx.MockTransport(handler))
 
+    MODEL_ID = "01a20754-b495-7ffa-ae55-3561fa37a66b"
+
+    def knox_manager(self, events, models=None):
+        def handler(request):
+            self.requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json=models if models is not None else [
+                    {"modelId": self.MODEL_ID,
+                     "name": [{"languageCode": "en", "content": "DeepSeek-V4.1-Flash-1017"}]}])
+            return httpx.Response(200, text="".join(
+                f"data: {json.dumps(e)}\n\n" for e in events))
+        return ProviderManager(self.settings, self.store, httpx.MockTransport(handler))
+
     def knox_credentials(self, exp=None):
         token = fake_jwt(exp or time.time() + 9999)
         self.store.set("knox", "x-openapi-token", "Bearer " + token)
         self.store.set("knox", "x-fabrix-client", token)
 
-    def test_knox_sends_nothing_without_documentation(self):
+    def test_knox_uses_the_documented_request(self):
         self.knox_credentials()
-        knox = self.manager({}).get()
-        with self.assertRaises(e.ContractNotVerifiedError):
-            knox.test_connection()
-        self.assertFalse(knox.authenticate().ok)
-        self.assertEqual(self.requests, [])
+        answer = json.dumps(GOOD)
+        events = [{"event_status": "THINK", "content": "reasoning that is not the answer"},
+                  {"event_status": "CHUNK", "content": answer[:10]},
+                  {"event_status": "CHUNK", "content": answer[10:]}]
+        result = MappingEngine(self.knox_manager(events).get()).generate(TEMPLATE, SCHEMA)
+        self.assertIsNotNone(result.sql)
+
+        models_request, messages_request = self.requests
+        self.assertEqual(models_request.method, "GET")
+        self.assertTrue(str(models_request.url).endswith("/openapi/chat/v1/models"))
+        self.assertEqual(str(messages_request.url),
+                         "https://nsds-api.fabrix-s.samsungsds.com/sds/trial/api-chat/openapi/chat/v1/messages")
+        body = json.loads(messages_request.content)
+        self.assertEqual(body["modelIds"], [self.MODEL_ID])
+        self.assertEqual(len(body["contents"]), 1)
+        self.assertIn("Map every template header", body["contents"][0])
+        headers = messages_request.headers
+        self.assertTrue(headers["x-openapi-token"].startswith("Bearer "))
+        self.assertIn("x-fabrix-client", headers)
+
+    def test_knox_reads_only_answer_chunks(self):
+        stream = "\n\n".join("data: " + json.dumps(e) for e in (
+            {"event_status": "THINK", "content": "reasoning"},
+            {"event_status": "CHUNK", "content": '{"ok":'},
+            {"event_status": "CHUNK", "content": " true}"},
+        ))
+        self.assertEqual(knox_provider._read_text(stream), '{"ok": true}')
+        with self.assertRaises(e.InvalidResponseError):
+            knox_provider._read_text('data: {"event_status": "THINK", "content": "only reasoning"}')
+        with self.assertRaises(e.InvalidResponseError):
+            knox_provider._read_text("data: not-json")
+
+    def test_knox_unknown_model_is_rejected(self):
+        self.knox_credentials()
+        models = [{"modelId": "other-id",
+                   "name": [{"languageCode": "en", "content": "Some Other Model"}]}]
+        with self.assertRaises(e.ConfigurationError) as c:
+            self.knox_manager([], models).get().test_connection()
+        self.assertIn("Some Other Model", str(c.exception))
+        self.assertEqual(self.requests[-1].method, "GET")
 
     def test_expired_knox_token_is_caught_locally(self):
         self.knox_credentials(exp=1000)
         with self.assertRaises(e.TokenExpiredError):
             self.manager({}).get().authenticate()
-
-    def test_knox_plumbing_with_made_up_contract(self):
-        """Proves the slot works. This shape is fictional, not the FabriX API."""
-        self.knox_credentials()
-        self.store.set("openai", "api_key", "OPENAI-FAKE")
-        self.settings.providers["knox"].base_url = "https://knox.test"
-        self.settings.providers["knox"].endpoint = "made-up"
-        contract = KnoxContract(lambda c, s, u: {"in": u}, lambda d: d["out"])
-        with mock.patch.object(knox_provider, "KNOX_CONTRACT", contract):
-            result = MappingEngine(self.manager({"out": json.dumps(GOOD)}).get()).generate(TEMPLATE, SCHEMA)
-        self.assertIsNotNone(result.sql)
-        headers = self.requests[0].headers
-        self.assertTrue(headers["x-openapi-token"].startswith("Bearer "))
-        self.assertIn("x-fabrix-client", headers)
-        self.assertNotIn("OPENAI-FAKE", str(headers.raw))
 
     def test_openai_works_without_knox(self):
         self.settings.active = "openai"

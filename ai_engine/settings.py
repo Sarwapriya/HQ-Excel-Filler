@@ -46,8 +46,10 @@ class ProviderConfig:
 
 
 DEFAULTS = {
-    # URL, endpoint and model are blank until the official FabriX documentation supplies them.
-    "knox": dict(display_name="Samsung Knox / FabriX", auth_type="FabriX dual header"),
+    "knox": dict(display_name="Samsung Knox / FabriX",
+                 base_url="https://nsds-api.fabrix-s.samsungsds.com/sds/trial/api-chat",
+                 endpoint="openapi/chat/v1/messages",
+                 model="DeepSeek-V4.1-Flash-1017", auth_type="FabriX dual header"),
     "openai": dict(display_name="OpenAI", base_url="https://api.openai.com/v1",
                    endpoint="chat/completions", auth_type="Bearer token"),
 }

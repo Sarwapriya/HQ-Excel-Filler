@@ -43,6 +43,18 @@ class HttpClient:
         return text
 
     def request_json(self, method: str, url: str, headers: dict, body: dict | None = None):
+        response = self._send(method, url, headers, body)
+        try:
+            return response.json()
+        except ValueError:
+            raise e.InvalidResponseError(
+                "The AI service returned a response that is not JSON.") from None
+
+    def request_text(self, method: str, url: str, headers: dict, body: dict | None = None) -> str:
+        """For endpoints that answer with an event stream or plain text, not one JSON object."""
+        return self._send(method, url, headers, body).text
+
+    def _send(self, method: str, url: str, headers: dict, body: dict | None = None) -> httpx.Response:
         url = require_https(url)
         # Redirects stay off so credentials cannot follow one to another host.
         # The default SSL context trusts the Windows store, including company CAs.
@@ -64,11 +76,7 @@ class HttpClient:
                         f"Base URL. ({type(ex).__name__})")
                 else:
                     if response.is_success:
-                        try:
-                            return response.json()
-                        except ValueError:
-                            raise e.InvalidResponseError(
-                                "The AI service returned a response that is not JSON.") from None
+                        return response
                     failure = self._map_error(response)
                     if response.status_code not in RETRY_STATUS:
                         raise failure
